@@ -33,9 +33,17 @@ jobs:
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
           echo "$ANDROID_HOME/platform-tools" >> $GITHUB_PATH
 
-      - name: Compilar COSMOS 7.1 Clean Header Edition
+      - name: Compilar COSMOS 8.0 Offline + Cropper + Delete + Smart Shuffle
         run: |
-          mkdir -p app/src/main/java/com/belmont/cosmos app/src/main/assets app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-xxhdpi
+          mkdir -p app/src/main/java/com/belmont/cosmos app/src/main/assets/css app/src/main/assets/webfonts app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-xxhdpi
+
+          # Empaquetar Tailwind, Font Awesome y tipografia digital DENTRO del APK para uso 100% OFFLINE
+          curl -fsSL -A "Mozilla/5.0" "https://cdn.tailwindcss.com" -o app/src/main/assets/tailwind.js
+          curl -fsSL "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" -o app/src/main/assets/css/all.min.css
+          for f in fa-solid-900.woff2 fa-regular-400.woff2 fa-brands-400.woff2; do
+            curl -fsSL "https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/webfonts/$f" -o "app/src/main/assets/webfonts/$f"
+          done
+          curl -sL "https://github.com/google/fonts/raw/main/ofl/sharetechmono/ShareTechMono-Regular.ttf" -o app/src/main/assets/ShareTechMono.ttf || true
 
           for img in ic_launcher.png app/src/main/res/drawable/ic_launcher.png; do
             if [ -f "$img" ]; then
@@ -132,8 +140,8 @@ jobs:
               applicationId "com.belmont.cosmos"
               minSdk 26
               targetSdk 34
-              versionCode 9
-              versionName "7.1-CLEAN"
+              versionCode 10
+              versionName "8.0-OFFLINE"
             }
             compileOptions {
               sourceCompatibility JavaVersion.VERSION_17
@@ -145,6 +153,7 @@ jobs:
             implementation 'androidx.core:core-ktx:1.12.0'
             implementation 'androidx.activity:activity-ktx:1.8.2'
             implementation 'androidx.media:media:1.7.0'
+            implementation 'androidx.exifinterface:exifinterface:1.3.7'
           }
           EOF
 
@@ -159,6 +168,7 @@ jobs:
             <uses-permission android:name="android.permission.BLUETOOTH" />
             <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
             <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
             <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
             <application
@@ -253,9 +263,11 @@ jobs:
           import android.view.View
           import android.webkit.*
           import androidx.activity.ComponentActivity
+          import androidx.activity.result.IntentSenderRequest
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.core.app.ActivityCompat
           import androidx.core.content.ContextCompat
+          import androidx.exifinterface.media.ExifInterface
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.*
@@ -284,9 +296,12 @@ jobs:
             private var pendingAutoPlay = false
             private var loadGeneration = 0
             private var pendingCoverTrackIndex = -1
+            private var pendingDeleteTrackIdx = -1
 
             private val trackList = mutableListOf<NativeTrack>()
             private var activeQueueIndices = mutableListOf<Int>()
+            private var shuffledQueue = mutableListOf<Int>()
+            private var shufflePos: Int = -1
             private var currentIndex: Int = -1
             private var shuffleMode: Boolean = false
             private var repeatMode: Int = 0
@@ -297,8 +312,15 @@ jobs:
 
             private val pickCoverLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
               if (uri != null && pendingCoverTrackIndex in trackList.indices) {
-                saveCustomCoverFromUri(pendingCoverTrackIndex, uri)
+                prepareCoverForCrop(pendingCoverTrackIndex, uri)
               }
+            }
+
+            private val deleteTrackLauncher = registerForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { res ->
+              if (res.resultCode == RESULT_OK && pendingDeleteTrackIdx in trackList.indices) {
+                finishAfterTrackDeleted(pendingDeleteTrackIdx)
+              }
+              pendingDeleteTrackIdx = -1
             }
 
             private val progressRunnable = object : Runnable {
@@ -353,6 +375,13 @@ jobs:
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                   val uriObj = request?.url ?: return null
                   val url = uriObj.toString()
+                  if (url.startsWith("https://cosmos.local/crop_temp")) {
+                    val f = File(cacheDir, "crop_temp.jpg")
+                    if (f.exists()) {
+                      val h = mapOf("Access-Control-Allow-Origin" to "*", "Cache-Control" to "no-store")
+                      return WebResourceResponse("image/jpeg", null, 200, "OK", h, BufferedInputStream(f.inputStream(), 32768))
+                    }
+                  }
                   if (url.startsWith("https://cosmos.local/customcover/")) {
                     val rawId = uriObj.lastPathSegment ?: return null
                     val safeId = rawId.replace(Regex("[^a-zA-Z0-9_-]"), "")
@@ -374,51 +403,134 @@ jobs:
               uiHandler.postDelayed(progressRunnable, 500L)
             }
 
-            private fun saveCustomCoverFromUri(idx: Int, uri: Uri) {
-              val track = trackList.getOrNull(idx) ?: return
+            // Prepara la foto seleccionada respetando orientacion EXIF para el editor de recorte
+            private fun prepareCoverForCrop(idx: Int, uri: Uri) {
               Thread {
                 try {
+                  val orientation = contentResolver.openInputStream(uri)?.use {
+                    ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                  } ?: ExifInterface.ORIENTATION_NORMAL
+
                   val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                   contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
                   var sample = 1
                   val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
-                  while (maxDim / sample > 1200) sample *= 2
+                  while (maxDim / sample > 1440) sample *= 2
 
-                  val decoded = contentResolver.openInputStream(uri)?.use {
+                  val raw = contentResolver.openInputStream(uri)?.use {
                     BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
                   } ?: return@Thread
 
-                  val scale = minOf(1f, 800f / maxOf(decoded.width, decoded.height).toFloat())
-                  val finalBmp = if (scale < 1f) {
-                    Bitmap.createScaledBitmap(decoded, (decoded.width * scale).toInt().coerceAtLeast(1), (decoded.height * scale).toInt().coerceAtLeast(1), true)
-                  } else decoded
-
-                  val dir = File(filesDir, "covers").apply { mkdirs() }
-                  FileOutputStream(File(dir, "${track.id}.jpg")).use { fos ->
-                    finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, fos)
+                  val rot = when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
                   }
+                  val oriented = if (rot != 0f) {
+                    val m = Matrix().apply { postRotate(rot) }
+                    Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+                  } else raw
 
-                  val newUrl = "https://cosmos.local/customcover/${track.id}?t=${System.currentTimeMillis()}"
+                  val tempFile = File(cacheDir, "crop_temp.jpg")
+                  FileOutputStream(tempFile).use { fos -> oriented.compress(Bitmap.CompressFormat.JPEG, 92, fos) }
+                  val tempUrl = "https://cosmos.local/crop_temp?t=${System.currentTimeMillis()}"
                   runOnUiThread {
-                    if (idx == currentIndex) {
-                      currentArtBitmap = finalBmp
-                      updateNotificationAndSession()
-                    }
-                    webView.evaluateJavascript("window.onNativeCoverUpdated($idx, ${JSONObject.quote(newUrl)});", null)
+                    webView.evaluateJavascript("window.onNativeImageReadyForCrop($idx, ${JSONObject.quote(tempUrl)});", null)
                   }
                 } catch (e: Exception) { e.printStackTrace() }
               }.start()
             }
 
+            // Guarda el recorte exacto elegido por el usuario (para la cancion o todo su album)
+            private fun saveCroppedCoverNative(idx: Int, normX: Double, normY: Double, normW: Double, normH: Double, applyToAlbum: Boolean) {
+              val track = trackList.getOrNull(idx) ?: return
+              Thread {
+                try {
+                  val tempFile = File(cacheDir, "crop_temp.jpg")
+                  if (!tempFile.exists()) return@Thread
+                  val src = BitmapFactory.decodeFile(tempFile.absolutePath) ?: return@Thread
+
+                  val cx = (normX * src.width).toInt().coerceIn(0, (src.width - 1).coerceAtLeast(0))
+                  val cy = (normY * src.height).toInt().coerceIn(0, (src.height - 1).coerceAtLeast(0))
+                  val cw = (normW * src.width).toInt().coerceIn(1, (src.width - cx).coerceAtLeast(1))
+                  val ch = (normH * src.height).toInt().coerceIn(1, (src.height - cy).coerceAtLeast(1))
+
+                  val cropped = Bitmap.createBitmap(src, cx, cy, cw, ch)
+                  val finalBmp = Bitmap.createScaledBitmap(cropped, 800, 800, true)
+
+                  val targets = if (applyToAlbum) {
+                    trackList.filter { it.album == track.album && it.isWa == track.isWa }
+                  } else listOf(track)
+
+                  val dir = File(filesDir, "covers").apply { mkdirs() }
+                  val ts = System.currentTimeMillis()
+                  val updatesArr = JSONArray()
+                  var affectsCurrent = false
+
+                  for (t in targets) {
+                    FileOutputStream(File(dir, "${t.id}.jpg")).use { fos ->
+                      finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, fos)
+                    }
+                    val url = "https://cosmos.local/customcover/${t.id}?t=$ts"
+                    updatesArr.put(JSONObject().apply { put("idx", t.index); put("url", url) })
+                    if (t.index == currentIndex) affectsCurrent = true
+                  }
+
+                  val jsonUpdates = updatesArr.toString()
+                  runOnUiThread {
+                    if (affectsCurrent) {
+                      currentArtBitmap = finalBmp
+                      updateNotificationAndSession()
+                    }
+                    webView.evaluateJavascript("window.onNativeCoversBatchUpdated(${JSONObject.quote(jsonUpdates)});", null)
+                  }
+                } catch (e: Exception) { e.printStackTrace() }
+              }.start()
+            }
+
+            // Eliminacion nativa compatible con Android 8 a Android 15+
+            private fun deleteTrackNative(idx: Int) {
+              val track = trackList.getOrNull(idx) ?: return
+              pendingDeleteTrackIdx = idx
+              val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, track.mediaId)
+              try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                  val pi = MediaStore.createDeleteRequest(contentResolver, listOf(contentUri))
+                  deleteTrackLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                } else {
+                  val deleted = contentResolver.delete(contentUri, null, null)
+                  if (deleted > 0) {
+                    finishAfterTrackDeleted(idx)
+                    pendingDeleteTrackIdx = -1
+                  }
+                }
+              } catch (e: Exception) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && e is RecoverableSecurityException) {
+                  deleteTrackLauncher.launch(IntentSenderRequest.Builder(e.userAction.actionIntent.intentSender).build())
+                } else {
+                  pendingDeleteTrackIdx = -1
+                }
+              }
+            }
+
+            private fun finishAfterTrackDeleted(idx: Int) {
+              val track = trackList.getOrNull(idx) ?: return
+              val wasCurrent = (idx == currentIndex)
+              val wasPlaying = wasCurrent && isPlayerPrepared && (mediaPlayer?.isPlaying == true)
+              try { File(File(filesDir, "covers"), "${track.id}.jpg").delete() } catch (_: Exception) {}
+              if (wasCurrent) {
+                releasePlayerCleanly()
+                currentIndex = -1
+              }
+              webView.evaluateJavascript("window.onNativeTrackDeleted(${JSONObject.quote(track.id)});", null)
+              scanDeviceMusic(autoStartIfStopped = wasPlaying)
+            }
+
             private fun initSingleAudioFocusRequest() {
-              val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
+              val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
               singleFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(true)
-                .setWillPauseWhenDucked(false)
+                .setAudioAttributes(attrs).setAcceptsDelayedFocusGain(true).setWillPauseWhenDucked(false)
                 .setOnAudioFocusChangeListener { change ->
                   when (change) {
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> try { mediaPlayer?.setVolume(0.35f, 0.35f) } catch (_: Exception) {}
@@ -448,12 +560,36 @@ jobs:
               }
             }
 
-            private fun loadTrackNative(index: Int, autoPlay: Boolean) {
+            // Fisher-Yates Shuffle Bag: reproduce 100% de las canciones antes de repetir cualquiera
+            private fun rebuildShuffleBag(startWithCurrent: Boolean) {
+              val base = if (activeQueueIndices.isNotEmpty()) activeQueueIndices.toList() else trackList.indices.filter { !trackList[it].isWa }
+              if (base.isEmpty()) { shuffledQueue.clear(); shufflePos = -1; return }
+              val pool = base.toMutableList()
+              val hasCur = startWithCurrent && currentIndex in pool
+              if (hasCur) pool.remove(currentIndex)
+              pool.shuffle()
+              shuffledQueue.clear()
+              if (hasCur) {
+                shuffledQueue.add(currentIndex)
+                shuffledQueue.addAll(pool)
+                shufflePos = 0
+              } else {
+                if (pool.size > 1 && pool.first() == currentIndex) {
+                  val swap = (1 until pool.size).random()
+                  val tmp = pool[0]; pool[0] = pool[swap]; pool[swap] = tmp
+                }
+                shuffledQueue.addAll(pool)
+                shufflePos = -1
+              }
+            }
+
+            private fun loadTrackNative(index: Int, autoPlay: Boolean, fromShuffleNav: Boolean = false) {
               if (index < 0 || index >= trackList.size) return
               loadGeneration++
               val gen = loadGeneration
               currentIndex = index
               pendingAutoPlay = autoPlay
+              if (shuffleMode && !fromShuffleNav) rebuildShuffleBag(true)
               val track = trackList[index]
 
               syncFullTrackToWeb(overridePlaying = autoPlay, overridePosMs = 0, overrideDurMs = track.durationMs.toInt())
@@ -569,6 +705,11 @@ jobs:
             private fun prevTrackNative() {
               if (trackList.isEmpty()) return
               try { if (isPlayerPrepared && (mediaPlayer?.currentPosition ?: 0) > 3500) { seekToMsNative(0L); return } } catch (_: Exception) {}
+              if (shuffleMode && shuffledQueue.isNotEmpty()) {
+                shufflePos = if (shufflePos > 0) shufflePos - 1 else shuffledQueue.lastIndex
+                loadTrackNative(shuffledQueue[shufflePos], true, fromShuffleNav = true)
+                return
+              }
               val queue = if (activeQueueIndices.isNotEmpty()) activeQueueIndices else trackList.indices.filter { !trackList[it].isWa }
               if (queue.isEmpty()) return
               val pos = queue.indexOf(currentIndex)
@@ -577,12 +718,24 @@ jobs:
 
             private fun nextTrackNative() {
               if (trackList.isEmpty()) return
+              if (shuffleMode) {
+                if (shuffledQueue.isEmpty()) rebuildShuffleBag(true)
+                if (shuffledQueue.isEmpty()) return
+                if (shufflePos + 1 < shuffledQueue.size) {
+                  shufflePos++
+                } else {
+                  rebuildShuffleBag(false)
+                  shufflePos = 0
+                }
+                if (shufflePos in shuffledQueue.indices) {
+                  loadTrackNative(shuffledQueue[shufflePos], true, fromShuffleNav = true)
+                }
+                return
+              }
               val queue = if (activeQueueIndices.isNotEmpty()) activeQueueIndices else trackList.indices.filter { !trackList[it].isWa }
               if (queue.isEmpty()) return
-              val nextIdx = if (shuffleMode) queue.random() else {
-                val pos = queue.indexOf(currentIndex)
-                if (pos >= 0 && pos + 1 < queue.size) queue[pos + 1] else queue.first()
-              }
+              val pos = queue.indexOf(currentIndex)
+              val nextIdx = if (pos >= 0 && pos + 1 < queue.size) queue[pos + 1] else queue.first()
               loadTrackNative(nextIdx, true)
             }
 
@@ -702,7 +855,7 @@ jobs:
             private fun setupMediaSessionAndChannel() {
               val channel = NotificationChannel(CHANNEL_ID, "COSMOS Native Audio", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
               getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-              mediaSession = MediaSession(this, "CosmosCleanSession").apply {
+              mediaSession = MediaSession(this, "CosmosOfflineSession").apply {
                 setCallback(object : MediaSession.Callback() {
                   override fun onPlay() { runOnUiThread { playNative() } }
                   override fun onPause() { runOnUiThread { pauseNative() } }
@@ -729,7 +882,9 @@ jobs:
               scanDeviceMusic()
             }
 
-            private fun scanDeviceMusic() {
+            // Separa SOLO notas de voz de WhatsApp; canciones mp3/wav/m4a recibidas por WA entran directo a Canciones
+            private fun scanDeviceMusic(autoStartIfStopped: Boolean = false) {
+              val playingIdBefore = trackList.getOrNull(currentIndex)?.id
               Thread {
                 val arr = JSONArray()
                 val scanned = mutableListOf<NativeTrack>()
@@ -765,11 +920,13 @@ jobs:
 
                     if (fullLower.contains("/ringtones/") || fullLower.contains("/notifications/") || fullLower.contains("/alarms/") || fullLower.contains("/system/")) continue
 
-                    val isWa = fullLower.contains("whatsapp") || nameLower.startsWith("ptt-") || (nameLower.startsWith("aud-") && nameLower.contains("-wa"))
                     val ext = nameLower.substringAfterLast('.', dataPath.lowercase().substringAfterLast('.', ""))
+                    val isMusicExt = (ext == "mp3" || ext == "wav" || ext == "m4a")
+                    val inWhatsApp = fullLower.contains("whatsapp")
+                    val isVoiceNote = fullLower.contains("whatsapp voice notes") || nameLower.startsWith("ptt-") || (inWhatsApp && !isMusicExt)
 
-                    if (!isWa) {
-                      if (ext != "mp3" && ext != "wav" && ext != "m4a") continue
+                    if (!isVoiceNote) {
+                      if (!isMusicExt) continue
                       if (fullLower.contains("sound_recorder") || fullLower.contains("callrecord") || fullLower.contains("voice recorder")) continue
                     }
 
@@ -778,16 +935,16 @@ jobs:
                     val albumId = c.getLong(albIdC)
                     val title = c.getString(titC) ?: displayName.substringBeforeLast('.')
                     val artist = c.getString(artC)?.takeIf { it != "<unknown>" } ?: "Edward Belmont"
-                    val album = c.getString(albC)?.takeIf { it != "<unknown>" } ?: (if (isWa) "WhatsApp" else "COSMOS")
+                    val album = c.getString(albC)?.takeIf { it != "<unknown>" } ?: (if (isVoiceNote) "Notas WA" else "COSMOS")
 
                     val customFile = File(coversDir, "$trackId.jpg")
                     val coverUrl = if (customFile.exists()) "https://cosmos.local/customcover/$trackId?t=${customFile.lastModified()}" else "https://cosmos.local/albumart/$albumId"
                     val thumbUrl = if (customFile.exists()) coverUrl else "https://cosmos.local/albumart/$albumId?thumb=1"
 
-                    scanned.add(NativeTrack(idx, trackId, id, title, artist, album, albumId, durationMs, isWa))
+                    scanned.add(NativeTrack(idx, trackId, id, title, artist, album, albumId, durationMs, isVoiceNote))
                     arr.put(JSONObject().apply {
                       put("id", trackId); put("mediaId", id); put("title", title); put("artist", artist); put("album", album)
-                      put("albumId", albumId); put("durationMs", durationMs); put("isWa", isWa)
+                      put("albumId", albumId); put("durationMs", durationMs); put("isWa", isVoiceNote)
                       put("thumb", thumbUrl); put("cover", coverUrl)
                     })
                     idx++
@@ -797,9 +954,17 @@ jobs:
                 runOnUiThread {
                   trackList.clear(); trackList.addAll(scanned)
                   activeQueueIndices = trackList.indices.filter { !trackList[it].isWa }.toMutableList()
+                  if (playingIdBefore != null) {
+                    currentIndex = trackList.indexOfFirst { it.id == playingIdBefore }
+                  }
+                  if (shuffleMode) rebuildShuffleBag(currentIndex >= 0)
                   webView.evaluateJavascript("window.onNativeLibraryLoaded(${JSONObject.quote(jsonStr)});", null)
-                  val firstMusic = trackList.indexOfFirst { !it.isWa }
-                  if (firstMusic >= 0 && currentIndex == -1) loadTrackNative(firstMusic, false)
+                  if (currentIndex >= 0) {
+                    syncFullTrackToWeb()
+                  } else {
+                    val firstMusic = trackList.indexOfFirst { !it.isWa }
+                    if (firstMusic >= 0) loadTrackNative(firstMusic, autoStartIfStopped)
+                  }
                 }
               }.start()
             }
@@ -814,12 +979,21 @@ jobs:
               @JavascriptInterface fun nextTrack() { runOnUiThread { nextTrackNative() } }
               @JavascriptInterface fun seekToPercent(pct: Double) { runOnUiThread { seekToPercentNative(pct) } }
               @JavascriptInterface fun seekByDeltaMs(deltaMs: Int) { runOnUiThread { seekByDeltaMsNative(deltaMs) } }
-              @JavascriptInterface fun setShuffleAndRepeat(shuffle: Boolean, repeat: Int) { runOnUiThread { shuffleMode = shuffle; repeatMode = repeat } }
+              @JavascriptInterface fun setShuffleAndRepeat(shuffle: Boolean, repeat: Int) {
+                runOnUiThread {
+                  val turnedOn = shuffle && !shuffleMode
+                  shuffleMode = shuffle; repeatMode = repeat
+                  if (turnedOn) rebuildShuffleBag(true)
+                }
+              }
               @JavascriptInterface fun pickCoverImage(idx: Int) {
                 runOnUiThread {
                   pendingCoverTrackIndex = idx
                   try { pickCoverLauncher.launch("image/*") } catch (_: Exception) {}
                 }
+              }
+              @JavascriptInterface fun saveCroppedCover(idx: Int, nx: Double, ny: Double, nw: Double, nh: Double, applyToAlbum: Boolean) {
+                runOnUiThread { saveCroppedCoverNative(idx, nx, ny, nw, nh, applyToAlbum) }
               }
               @JavascriptInterface fun resetCustomCover(idx: Int) {
                 runOnUiThread {
@@ -834,13 +1008,17 @@ jobs:
                   webView.evaluateJavascript("window.onNativeCoverReset($idx, ${JSONObject.quote(defCover)}, ${JSONObject.quote(defThumb)});", null)
                 }
               }
+              @JavascriptInterface fun deleteTrack(idx: Int) { runOnUiThread { deleteTrackNative(idx) } }
               @JavascriptInterface fun setActiveQueue(jsonIndices: String) {
                 runOnUiThread {
                   try {
                     val arr = JSONArray(jsonIndices)
                     val list = mutableListOf<Int>()
                     for (i in 0 until arr.length()) list.add(arr.getInt(i))
-                    if (list.isNotEmpty()) activeQueueIndices = list
+                    if (list.isNotEmpty() && list != activeQueueIndices) {
+                      activeQueueIndices = list
+                      if (shuffleMode) rebuildShuffleBag(true)
+                    }
                   } catch (_: Exception) {}
                 }
               }
@@ -944,14 +1122,14 @@ jobs:
             <meta charset="UTF-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
             <title>COSMOS</title>
-            <script src="https://cdn.tailwindcss.com"></script>
-            <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css" rel="stylesheet">
+            <script src="tailwind.js"></script>
+            <link href="css/all.min.css" rel="stylesheet">
             <style>
-              @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Montserrat:wght@200;300;400;600&display=swap');
-              body { background-color: #040109; color: #f5f0ff; font-family: 'Plus Jakarta Sans', sans-serif; overflow-x: hidden; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+              @font-face { font-family: 'Share Tech Mono'; src: url('ShareTechMono.ttf') format('truetype'); font-display: swap; }
+              body { background-color: #040109; color: #f5f0ff; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; overflow-x: hidden; user-select: none; -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
               .cosmos-bg { background-color: #040109; background-image: radial-gradient(circle at 18% 0%, rgba(192,38,211,0.26) 0%, transparent 45%), radial-gradient(circle at 85% 12%, rgba(124,58,237,0.30) 0%, transparent 50%), radial-gradient(circle at 50% 65%, rgba(217,70,239,0.14) 0%, transparent 55%); }
-              .digital-cosmos { font-family: 'Share Tech Mono', monospace; letter-spacing: 0.28em; text-shadow: 0 0 14px rgba(217,70,239,0.85); }
-              .belmont-thin { font-family: 'Montserrat', sans-serif; font-weight: 300; letter-spacing: 0.36em; }
+              .digital-cosmos { font-family: 'Share Tech Mono', ui-monospace, monospace; letter-spacing: 0.28em; text-shadow: 0 0 14px rgba(217,70,239,0.85); }
+              .belmont-thin { font-family: system-ui, sans-serif; font-weight: 300; letter-spacing: 0.36em; }
               .glass-bar { background: rgba(15,6,28,0.92); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); border: 1px solid rgba(232,121,249,0.24); }
               .card-2027 { background: linear-gradient(145deg, rgba(28,12,52,0.92) 0%, rgba(12,4,24,0.96) 100%); border: 1px solid rgba(216,180,254,0.16); box-shadow: 0 6px 18px rgba(0,0,0,0.5); }
               .song-row-fast { background: linear-gradient(145deg, rgba(24,10,44,0.88) 0%, rgba(11,4,22,0.94) 100%); border: 1px solid rgba(192,132,252,0.12); content-visibility: auto; contain-intrinsic-size: 68px; transform: translateZ(0); }
@@ -1033,7 +1211,7 @@ jobs:
               <button onclick="switchTab('playlists')" id="tab-playlists" class="px-4 py-1.5 rounded-full text-xs font-semibold glass-pill text-purple-200/85 whitespace-nowrap flex items-center gap-1">Playlists</button>
               <button onclick="switchTab('artists')" id="tab-artists" class="px-4 py-1.5 rounded-full text-xs font-semibold glass-pill text-purple-200/85 whitespace-nowrap flex items-center gap-1">Artistas</button>
               <button onclick="switchTab('albums')" id="tab-albums" class="px-4 py-1.5 rounded-full text-xs font-semibold glass-pill text-purple-200/85 whitespace-nowrap flex items-center gap-1">Álbumes</button>
-              <button onclick="switchTab('whatsapp')" id="tab-whatsapp" class="px-4 py-1.5 rounded-full text-xs font-semibold glass-pill text-purple-200/75 whitespace-nowrap flex items-center gap-1.5"><i class="fa-brands fa-whatsapp text-emerald-400 text-xs"></i> WA (<span id="countWa">0</span>)</button>
+              <button onclick="switchTab('whatsapp')" id="tab-whatsapp" class="px-4 py-1.5 rounded-full text-xs font-semibold glass-pill text-purple-200/75 whitespace-nowrap flex items-center gap-1.5"><i class="fa-brands fa-whatsapp text-emerald-400 text-xs"></i> Notas WA (<span id="countWa">0</span>)</button>
             </nav>
 
             <main id="libraryContainer" class="px-4 flex-1 space-y-2 overflow-y-auto"></main>
@@ -1130,6 +1308,7 @@ jobs:
                   <button onclick="sheetAddToPlaylist()" class="w-full p-3.5 rounded-2xl glass-pill flex items-center gap-3.5 text-left text-purple-100"><i class="fa-solid fa-list-ul text-fuchsia-400 text-base w-5 text-center"></i><span>Añadir a una Playlist...</span></button>
                   <button onclick="sheetShareTrack()" class="w-full p-3.5 rounded-2xl glass-pill flex items-center gap-3.5 text-left text-purple-100"><i class="fa-solid fa-share-nodes text-purple-400 text-base w-5 text-center"></i><span>Compartir canción (WhatsApp, Bluetooth, etc.)</span></button>
                   <button onclick="sheetEditTrack()" class="w-full p-3.5 rounded-2xl glass-pill flex items-center gap-3.5 text-left text-purple-100"><i class="fa-solid fa-pen-to-square text-fuchsia-300 text-base w-5 text-center"></i><span>Editar nombre, artista o portada</span></button>
+                  <button onclick="sheetDeleteTrack()" class="w-full p-3.5 rounded-2xl bg-red-950/60 border border-red-700/45 flex items-center gap-3.5 text-left text-red-300"><i class="fa-regular fa-trash-can text-red-400 text-base w-5 text-center"></i><span>Eliminar canción del dispositivo</span></button>
                 </div>
               </div>
             </div>
@@ -1157,7 +1336,7 @@ jobs:
                   <img id="editCoverPreview" src="ic_launcher.png" class="w-20 h-20 cover-row object-cover shrink-0 bg-[#090314] shadow-lg" />
                   <div class="flex-1 space-y-2">
                     <button type="button" onclick="pickCoverFromGallery()" class="w-full py-2.5 px-3 rounded-2xl bg-gradient-to-r from-purple-600 to-fuchsia-600 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-md active:scale-95">
-                      <i class="fa-regular fa-image"></i> Elegir de la galería
+                      <i class="fa-regular fa-image"></i> Elegir y ajustar portada
                     </button>
                     <button type="button" onclick="resetCoverToOriginal()" class="w-full py-1.5 px-3 rounded-2xl glass-pill text-purple-300 text-[11px] font-semibold active:scale-95">
                       Restaurar original
@@ -1172,6 +1351,38 @@ jobs:
                   </div>
                 </div>
                 <div class="flex justify-end gap-2 pt-1"><button onclick="closeModal('editModal')" class="px-4 py-2 rounded-full glass-pill text-purple-300 text-xs">Cancelar</button><button onclick="saveTrackEdits()" class="px-5 py-2 rounded-full bg-gradient-to-r from-purple-600 to-fuchsia-600 text-white text-xs font-bold">Guardar</button></div>
+              </div>
+            </div>
+
+            <!-- MODAL RECORTAR Y ENCUADRAR PORTADA -->
+            <div id="cropModal" class="fixed inset-0 z-[85] bg-black/92 hidden items-center justify-center p-4">
+              <div class="card-2027 rounded-3xl w-full max-w-sm p-5 space-y-4">
+                <div class="flex justify-between items-center border-b border-purple-800/40 pb-2">
+                  <h3 class="font-bold text-sm text-white">Ajustar Portada</h3>
+                  <button onclick="closeModal('cropModal')" class="text-purple-400"><i class="fa-solid fa-xmark"></i></button>
+                </div>
+                <p class="text-[11px] text-purple-300/80 text-center">Arrastra la foto o haz zoom para elegir qué parte se verá</p>
+                <div id="cropViewport" class="relative w-[260px] h-[260px] mx-auto overflow-hidden rounded-3xl border-2 border-fuchsia-400/80 bg-black touch-none shadow-[0_0_24px_rgba(217,70,239,0.3)]">
+                  <img id="cropImg" src="" class="absolute max-w-none select-none pointer-events-none" />
+                  <div class="absolute inset-0 pointer-events-none grid grid-cols-3 grid-rows-3">
+                    <div class="border-r border-b border-white/15"></div><div class="border-r border-b border-white/15"></div><div class="border-b border-white/15"></div>
+                    <div class="border-r border-b border-white/15"></div><div class="border-r border-b border-white/15"></div><div class="border-b border-white/15"></div>
+                    <div class="border-r border-white/15"></div><div class="border-r border-white/15"></div><div></div>
+                  </div>
+                </div>
+                <div class="flex items-center gap-3 px-1">
+                  <i class="fa-solid fa-magnifying-glass-minus text-xs text-purple-300"></i>
+                  <input type="range" id="cropZoomSlider" min="1" max="3" step="0.02" value="1" oninput="onCropZoomSlider(this.value)" class="flex-1" />
+                  <i class="fa-solid fa-magnifying-glass-plus text-xs text-fuchsia-300"></i>
+                </div>
+                <label class="flex items-center gap-2.5 text-xs text-purple-200 px-1 cursor-pointer">
+                  <input type="checkbox" id="cropApplyAlbum" class="w-4 h-4 accent-fuchsia-500 rounded" />
+                  <span>Aplicar también a todo este álbum</span>
+                </label>
+                <div class="flex justify-end gap-2 pt-1">
+                  <button onclick="closeModal('cropModal')" class="px-4 py-2 rounded-full glass-pill text-purple-300 text-xs">Cancelar</button>
+                  <button onclick="confirmCropCover()" class="px-5 py-2 rounded-full bg-gradient-to-r from-purple-600 to-fuchsia-600 text-white text-xs font-bold shadow-md">Aplicar recorte</button>
+                </div>
               </div>
             </div>
 
@@ -1201,7 +1412,7 @@ jobs:
               </div>
             </div>
 
-            <div id="cosmosToast" class="fixed top-20 left-1/2 -translate-x-1/2 z-[90] px-4 py-2 rounded-full bg-gradient-to-r from-purple-700 to-fuchsia-600 text-white text-xs font-bold shadow-lg opacity-0 pointer-events-none transition-opacity duration-200">Listo</div>
+            <div id="cosmosToast" class="fixed top-20 left-1/2 -translate-x-1/2 z-[95] px-4 py-2 rounded-full bg-gradient-to-r from-purple-700 to-fuchsia-600 text-white text-xs font-bold shadow-lg opacity-0 pointer-events-none transition-opacity duration-200">Listo</div>
 
             <script>
               window.defaultLogoDataUri = "data:image/svg+xml;utf8," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 300"><rect width="300" height="300" fill="#06020d"/><circle cx="150" cy="150" r="110" fill="none" stroke="#a855f7" stroke-width="3" opacity="0.5"/><path d="M80 138 A72 72 0 0 1 220 138" fill="none" stroke="#f0abfc" stroke-width="6" stroke-linecap="round"/><polygon points="150,55 88,168 122,168 150,108" fill="#f5d0fe"/><polygon points="150,55 212,168 178,168 150,108" fill="#a855f7"/><polygon points="124,162 150,235 176,162 150,184" fill="#c084fc"/><polygon points="150,122 162,146 150,170 138,146" fill="#ffffff"/></svg>`);
@@ -1221,6 +1432,94 @@ jobs:
                 "Metal": [7, 3, -3, 5, 7], "Rock": [5, 3, -1, 4, 5], "Pop": [2, 3, 4, 3, 3], "Acoustic": [3, 2, 1, 4, 5],
                 "Bass Boost": [9, 6, 0, 1, 2], "Vocal": [-2, 1, 6, 5, 2], "Synthwave": [7, 4, -1, 3, 6], "Salsa": [4, 3, 3, 4, 5],
                 "Cumbia": [7, 5, 1, 3, 4], "Jazz": [4, 2, -1, 3, 4], "Classical": [3, 1, 0, 3, 5], "Plano": [0, 0, 0, 0, 0]
+              };
+
+              // Estado del recortador de portada
+              const CROP_BOX = 260;
+              let cropTrackIdx = -1, cropNatW = 1, cropNatH = 1, cropBaseScale = 1, cropZoom = 1, cropPanX = 0, cropPanY = 0;
+              let cropDragging = false, cropLastX = 0, cropLastY = 0, cropPinchDist = 0, cropPinchStartZoom = 1;
+
+              function updateCropTransform() {
+                const dispW = cropNatW * cropBaseScale * cropZoom;
+                const dispH = cropNatH * cropBaseScale * cropZoom;
+                const maxX = Math.max(0, (dispW - CROP_BOX) / 2);
+                const maxY = Math.max(0, (dispH - CROP_BOX) / 2);
+                cropPanX = Math.max(-maxX, Math.min(maxX, cropPanX));
+                cropPanY = Math.max(-maxY, Math.min(maxY, cropPanY));
+                const img = document.getElementById("cropImg");
+                img.style.width = `${dispW}px`;
+                img.style.height = `${dispH}px`;
+                img.style.left = `${(CROP_BOX - dispW) / 2 + cropPanX}px`;
+                img.style.top = `${(CROP_BOX - dispH) / 2 + cropPanY}px`;
+              }
+
+              function onCropZoomSlider(val) {
+                cropZoom = Math.max(1, Math.min(3, parseFloat(val) || 1));
+                updateCropTransform();
+              }
+
+              window.onNativeImageReadyForCrop = function(idx, tempUrl) {
+                cropTrackIdx = idx;
+                cropZoom = 1; cropPanX = 0; cropPanY = 0;
+                document.getElementById("cropZoomSlider").value = "1";
+                document.getElementById("cropApplyAlbum").checked = false;
+                const img = document.getElementById("cropImg");
+                img.onload = () => {
+                  cropNatW = img.naturalWidth || 1;
+                  cropNatH = img.naturalHeight || 1;
+                  cropBaseScale = Math.max(CROP_BOX / cropNatW, CROP_BOX / cropNatH);
+                  updateCropTransform();
+                  openModal("cropModal");
+                };
+                img.src = tempUrl;
+              };
+
+              function confirmCropCover() {
+                if (cropTrackIdx < 0) return;
+                const dispW = cropNatW * cropBaseScale * cropZoom;
+                const dispH = cropNatH * cropBaseScale * cropZoom;
+                const imgLeft = (CROP_BOX - dispW) / 2 + cropPanX;
+                const imgTop = (CROP_BOX - dispH) / 2 + cropPanY;
+                const normX = Math.max(0, Math.min(1, (-imgLeft) / dispW));
+                const normY = Math.max(0, Math.min(1, (-imgTop) / dispH));
+                const normW = Math.max(0.05, Math.min(1 - normX, CROP_BOX / dispW));
+                const normH = Math.max(0.05, Math.min(1 - normY, CROP_BOX / dispH));
+                const applyAlbum = document.getElementById("cropApplyAlbum").checked;
+                closeModal("cropModal");
+                if (window.CosmosNative) {
+                  window.CosmosNative.saveCroppedCover(cropTrackIdx, normX, normY, normW, normH, applyAlbum);
+                }
+              }
+
+              window.onNativeCoversBatchUpdated = function(jsonStr) {
+                try {
+                  const updates = typeof jsonStr === "string" ? JSON.parse(jsonStr) : jsonStr;
+                  updates.forEach(u => {
+                    const t = tracks[u.idx]; if (!t) return;
+                    t.cover = u.url; t.thumb = u.url;
+                    if (editingTrackIdx === u.idx) setImageWithFallback(document.getElementById("editCoverPreview"), u.url);
+                    if (currentTrackIndex === u.idx) {
+                      setImageWithFallback(document.getElementById("miniCover"), u.url);
+                      setImageWithFallback(document.getElementById("fullCover"), u.url);
+                      setImageWithFallback(document.getElementById("ambientCoverBlur"), u.url);
+                    }
+                    const rowImg = document.getElementById(`song-img-${u.idx}`);
+                    if (rowImg) rowImg.src = u.url;
+                  });
+                  if (currentTab === "albums" || currentTab === "artists" || currentTab === "playlists") renderLibrary();
+                  showToast(updates.length > 1 ? `✨ Portada aplicada a ${updates.length} canciones` : "✨ Portada actualizada");
+                } catch(e) {}
+              };
+
+              window.onNativeTrackDeleted = function(trackId) {
+                likedTrackIds = likedTrackIds.filter(id => id !== trackId);
+                localStorage.setItem("cosmos_likes_2027", JSON.stringify(likedTrackIds));
+                userPlaylists.forEach(pl => { pl.tracks = pl.tracks.filter(id => id !== trackId); });
+                localStorage.setItem("cosmos_playlists_2027", JSON.stringify(userPlaylists));
+                delete customOverrides[trackId];
+                localStorage.setItem("cosmos_overrides_2027", JSON.stringify(customOverrides));
+                updateBentoCounters();
+                showToast("🗑️ Canción eliminada");
               };
 
               function showToast(msg) {
@@ -1265,20 +1564,6 @@ jobs:
                   updateBentoCounters();
                   renderLibrary();
                 } catch(e) {}
-              };
-
-              window.onNativeCoverUpdated = function(idx, newUrl) {
-                const t = tracks[idx]; if (!t) return;
-                t.cover = newUrl; t.thumb = newUrl;
-                if (editingTrackIdx === idx) setImageWithFallback(document.getElementById("editCoverPreview"), newUrl);
-                if (currentTrackIndex === idx) {
-                  setImageWithFallback(document.getElementById("miniCover"), newUrl);
-                  setImageWithFallback(document.getElementById("fullCover"), newUrl);
-                  setImageWithFallback(document.getElementById("ambientCoverBlur"), newUrl);
-                }
-                const rowImg = document.getElementById(`song-img-${idx}`);
-                if (rowImg) rowImg.src = newUrl;
-                showToast("✨ Portada actualizada");
               };
 
               window.onNativeCoverReset = function(idx, defCover, defThumb) {
@@ -1370,6 +1655,11 @@ jobs:
               function sheetAddToPlaylist() { closeModal("actionSheetModal"); openAddToPlaylistModal(actionSheetTrackIdx); }
               function sheetShareTrack() { closeModal("actionSheetModal"); shareTrack(actionSheetTrackIdx); }
               function sheetEditTrack() { closeModal("actionSheetModal"); openEditModal(actionSheetTrackIdx); }
+              function sheetDeleteTrack() {
+                const idx = actionSheetTrackIdx;
+                closeModal("actionSheetModal");
+                if (idx >= 0 && window.CosmosNative) window.CosmosNative.deleteTrack(idx);
+              }
 
               function shareTrack(idx) {
                 const t = tracks[idx]; if (!t) return;
@@ -1536,6 +1826,7 @@ jobs:
                 shuffleMode = !shuffleMode;
                 document.getElementById("shuffleBtn").className = shuffleMode ? "w-9 h-9 rounded-full flex items-center justify-center text-fuchsia-400" : "w-9 h-9 rounded-full flex items-center justify-center text-purple-400/50";
                 if (window.CosmosNative) window.CosmosNative.setShuffleAndRepeat(shuffleMode, repeatMode);
+                showToast(shuffleMode ? "🔀 Aleatorio inteligente activado" : "Orden secuencial");
               }
 
               function cycleRepeat() {
@@ -1626,7 +1917,7 @@ jobs:
                 if (currentTab === "whatsapp") {
                   const filteredWa = waTracks.filter(matchesQuery);
                   if (!filteredWa.length) {
-                    container.innerHTML = `<div class="card-2027 rounded-3xl p-8 text-center text-xs text-purple-300/80"><i class="fa-brands fa-whatsapp text-2xl text-emerald-400 mb-2 block"></i>No hay audios de WhatsApp aquí.</div>`;
+                    container.innerHTML = `<div class="card-2027 rounded-3xl p-8 text-center text-xs text-purple-300/80"><i class="fa-brands fa-whatsapp text-2xl text-emerald-400 mb-2 block"></i>No hay notas de voz de WhatsApp aquí.</div>`;
                     return;
                   }
                   syncQueueWithNative(filteredWa);
@@ -1728,15 +2019,11 @@ jobs:
               }
 
               function pickCoverFromGallery() {
-                if (editingTrackIdx >= 0 && window.CosmosNative) {
-                  window.CosmosNative.pickCoverImage(editingTrackIdx);
-                }
+                if (editingTrackIdx >= 0 && window.CosmosNative) window.CosmosNative.pickCoverImage(editingTrackIdx);
               }
 
               function resetCoverToOriginal() {
-                if (editingTrackIdx >= 0 && window.CosmosNative) {
-                  window.CosmosNative.resetCustomCover(editingTrackIdx);
-                }
+                if (editingTrackIdx >= 0 && window.CosmosNative) window.CosmosNative.resetCustomCover(editingTrackIdx);
               }
 
               function saveTrackEdits() {
@@ -1762,7 +2049,39 @@ jobs:
               function openModal(id) { document.getElementById(id).classList.remove("hidden"); document.getElementById(id).classList.add("flex"); }
               function closeModal(id) { document.getElementById(id).classList.add("hidden"); document.getElementById(id).classList.remove("flex"); }
 
+              function initCropperGestures() {
+                const vp = document.getElementById("cropViewport");
+                const getDist = (t1, t2) => Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+                vp.addEventListener("touchstart", e => {
+                  if (e.touches.length === 1) {
+                    cropDragging = true;
+                    cropLastX = e.touches[0].clientX; cropLastY = e.touches[0].clientY;
+                  } else if (e.touches.length === 2) {
+                    cropDragging = false;
+                    cropPinchDist = getDist(e.touches[0], e.touches[1]);
+                    cropPinchStartZoom = cropZoom;
+                  }
+                }, { passive: false });
+                vp.addEventListener("touchmove", e => {
+                  e.preventDefault();
+                  if (e.touches.length === 1 && cropDragging) {
+                    const dx = e.touches[0].clientX - cropLastX;
+                    const dy = e.touches[0].clientY - cropLastY;
+                    cropLastX = e.touches[0].clientX; cropLastY = e.touches[0].clientY;
+                    cropPanX += dx; cropPanY += dy;
+                    updateCropTransform();
+                  } else if (e.touches.length === 2 && cropPinchDist > 0) {
+                    const d = getDist(e.touches[0], e.touches[1]);
+                    cropZoom = Math.max(1, Math.min(3, cropPinchStartZoom * (d / cropPinchDist)));
+                    document.getElementById("cropZoomSlider").value = cropZoom.toFixed(2);
+                    updateCropTransform();
+                  }
+                }, { passive: false });
+                vp.addEventListener("touchend", () => { cropDragging = false; cropPinchDist = 0; });
+              }
+
               window.addEventListener("DOMContentLoaded", () => {
+                initCropperGestures();
                 renderEqButtons(); updateBentoCounters(); rescanPhoneLibrary();
                 const splash = document.getElementById("welcomeSplash");
                 const bar = document.getElementById("splashBar");
